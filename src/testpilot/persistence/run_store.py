@@ -80,13 +80,16 @@ class SQLiteRunStore:
             return None
         return AgentRunState.model_validate_json(row["state_json"])
 
-    def list_runs(self) -> list[AgentRunState]:
-        """Return all persisted `AgentRunState` records ordered by update time."""
+    def list_runs(self, *, visitor_id: str | None = None) -> list[AgentRunState]:
+        """Return persisted `AgentRunState` records, optionally filtered by `visitor_id`."""
         with self._lock:
             rows = self._conn.execute(
                 "SELECT state_json FROM agent_runs ORDER BY updated_at DESC"
             ).fetchall()
-        return [AgentRunState.model_validate_json(row["state_json"]) for row in rows]
+        runs = [AgentRunState.model_validate_json(row["state_json"]) for row in rows]
+        if visitor_id is not None:
+            return [r for r in runs if r.visitor_id == visitor_id]
+        return runs
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""

@@ -1,6 +1,7 @@
 """Google Gemini LLM client using the official `google-genai` SDK."""
 
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 import random
 import time
@@ -12,6 +13,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 
 from testpilot.config import Settings
+from testpilot.context.manager import estimate_text_tokens, estimate_tools_tokens
 from testpilot.llm.client import LLMClient
 from testpilot.llm.errors import (
     LLMAuthenticationError,
@@ -53,6 +55,25 @@ def _extract_retry_after(exc: genai_errors.APIError) -> float | None:
         return None
 
 
+def _detect_quota_dimension(message: str) -> str | None:
+    """Distinguish Gemini RPM, TPM, and RPD quota dimensions from error text."""
+    lowered = message.lower()
+    if any(tok in lowered for tok in ("per day", "requests per day", "rpd", "daily")):
+        return "RPD"
+    if any(tok in lowered for tok in ("tokens per minute", "tpm", "token limit", "input_token")):
+        return "TPM"
+    if any(tok in lowered for tok in ("requests per minute", "rpm", "per minute", "rate limit")):
+        return "RPM"
+    return None
+
+
+def _sanitize_provider_detail(message: str, *, max_len: int = 240) -> str:
+    cleaned = " ".join(message.split())
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned
+
+
 def _classify_sdk_error(exc: Exception) -> LLMError:
     """Map an SDK or transport exception into a structured `LLMError`."""
     if isinstance(exc, LLMError):
@@ -78,15 +99,25 @@ def _classify_sdk_error(exc: Exception) -> LLMError:
                 status_code=404,
             )
         if code == 429:
-            if "quota" in lowered and "per minute" not in lowered and "rate limit" not in lowered:
+            dimension = _detect_quota_dimension(message)
+            detail = _sanitize_provider_detail(message)
+            if dimension == "RPD" or (
+                "quota" in lowered and dimension not in ("RPM", "TPM")
+            ):
+                dim_label = f" ({dimension})" if dimension else ""
                 return LLMQuotaExhaustedError(
-                    "Gemini API quota exhausted.",
+                    f"Gemini API quota exhausted{dim_label}: {detail}",
                     status_code=429,
+                    quota_dimension=dimension,
+                    provider_detail=detail,
                 )
+            dim_label = f" ({dimension})" if dimension else ""
             return LLMRateLimitError(
-                "Gemini API rate limit exceeded.",
+                f"Gemini API rate limit exceeded{dim_label}: {detail}",
                 status_code=429,
                 retry_after_seconds=_extract_retry_after(exc),
+                quota_dimension=dimension,
+                provider_detail=detail,
             )
         if code is not None and 500 <= code < 600:
             return LLMTransientError(
@@ -158,10 +189,15 @@ class GeminiLLMClient(LLMClient):
         *,
         sdk_client: Any | None = None,
         sleep_func: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        monotonic_func: Callable[[], float] = time.monotonic,
     ) -> None:
         self._settings = settings
         self._sdk_client = sdk_client
         self._sleep = sleep_func
+        self._monotonic = monotonic_func
+        self._request_timestamps: deque[float] = deque()
+        self._token_events: deque[tuple[float, int]] = deque()
+        self._model_cooldown_until: dict[str, float] = {}
 
     def _get_sdk_client(self) -> Any:
         """Lazily initialize the `genai.Client` only when a real call is made."""
@@ -368,6 +404,80 @@ class GeminiLLMClient(LLMClient):
             raw_model_content=content,
         )
 
+    def _estimate_request_tokens(
+        self,
+        *,
+        messages: Sequence[LLMMessage],
+        tools: Sequence[ToolDefinition],
+        system_instruction: str | None,
+    ) -> int:
+        tokens = estimate_text_tokens(system_instruction) + estimate_tools_tokens(tools)
+        for msg in messages:
+            tokens += estimate_text_tokens(msg.text) + 4
+        return max(1, tokens)
+
+    def _prune_rate_windows(self, now: float) -> None:
+        cutoff = now - 60.0
+        while self._request_timestamps and self._request_timestamps[0] <= cutoff:
+            self._request_timestamps.popleft()
+        while self._token_events and self._token_events[0][0] <= cutoff:
+            self._token_events.popleft()
+
+    async def _throttle_if_needed(self, estimated_tokens: int) -> None:
+        """Enforce configured RPM and TPM budgets using a 60s sliding window."""
+        rpm_limit = self._settings.llm_rpm_limit
+        tpm_limit = self._settings.llm_tpm_limit
+        if rpm_limit is None and tpm_limit is None:
+            return
+
+        now = self._monotonic()
+        self._prune_rate_windows(now)
+
+        wait_seconds = 0.0
+        if rpm_limit is not None and len(self._request_timestamps) >= rpm_limit:
+            oldest_req = self._request_timestamps[0]
+            wait_seconds = max(wait_seconds, (oldest_req + 60.0) - now + 0.05)
+
+        if tpm_limit is not None and self._token_events:
+            used_tpm = sum(tok for _, tok in self._token_events)
+            if used_tpm + estimated_tokens > tpm_limit:
+                # Wait until enough token events expire from the 60s window
+                acc = used_tpm
+                for ts, tok in self._token_events:
+                    acc -= tok
+                    if acc + estimated_tokens <= tpm_limit:
+                        wait_seconds = max(wait_seconds, (ts + 60.0) - now + 0.05)
+                        break
+                else:
+                    wait_seconds = max(wait_seconds, (self._token_events[-1][0] + 60.0) - now + 0.05)
+
+        if wait_seconds > 0:
+            await self._sleep(min(wait_seconds, 60.0))
+            self._prune_rate_windows(self._monotonic())
+
+    def _record_rate_usage(self, tokens_used: int) -> None:
+        now = self._monotonic()
+        self._request_timestamps.append(now)
+        if tokens_used > 0:
+            self._token_events.append((now, tokens_used))
+
+    def _select_candidate_models(self) -> list[str]:
+        """Return candidate models skipping any currently in cooldown."""
+        primary = self._settings.gemini_model
+        all_models = [primary]
+        fallback = self._settings.gemini_fallback_model
+        if fallback and fallback.strip() and fallback.strip() != primary:
+            all_models.append(fallback.strip())
+
+        now = self._monotonic()
+        available = [m for m in all_models if self._model_cooldown_until.get(m, 0.0) <= now]
+        return available if available else all_models
+
+    def _mark_model_cooldown(self, model_name: str) -> None:
+        cooldown = self._settings.llm_model_cooldown_seconds
+        if cooldown > 0:
+            self._model_cooldown_until[model_name] = self._monotonic() + cooldown
+
     async def generate(
         self,
         *,
@@ -379,7 +489,7 @@ class GeminiLLMClient(LLMClient):
     ) -> LLMResponse:
         """Send conversation contents and function declarations to Gemini."""
         client = self._get_sdk_client()
-        model = self._settings.gemini_model
+        primary_model = self._settings.gemini_model
 
         resolved_system = system_instruction
         if resolved_system is None:
@@ -395,21 +505,24 @@ class GeminiLLMClient(LLMClient):
             max_output_tokens=max_output_tokens,
         )
 
+        estimated_req_tokens = self._estimate_request_tokens(
+            messages=messages,
+            tools=tools,
+            system_instruction=resolved_system,
+        )
         max_retries = self._settings.llm_max_retries
         start_time = time.perf_counter()
         retry_count = 0
 
-        candidate_models = [model]
-        fallback = self._settings.gemini_fallback_model
-        if fallback and fallback.strip() and fallback.strip() != model:
-            candidate_models.append(fallback.strip())
+        candidate_models = self._select_candidate_models()
 
         last_error: LLMError | None = None
         for model_idx, active_model in enumerate(candidate_models):
-            is_fallback = model_idx > 0
+            is_fallback = active_model != primary_model
             model_attempts = 2 if is_fallback else (max_retries + 1)
             for attempt in range(model_attempts):
                 try:
+                    await self._throttle_if_needed(estimated_req_tokens)
                     raw_response = await client.aio.models.generate_content(
                         model=active_model,
                         contents=contents,
@@ -422,15 +535,22 @@ class GeminiLLMClient(LLMClient):
                         duration_ms=duration_ms,
                         retry_count=retry_count,
                     )
+                    observed_tokens = (
+                        normalized.usage.total_tokens
+                        if normalized.usage.total_tokens is not None
+                        else estimated_req_tokens
+                    )
+                    self._record_rate_usage(observed_tokens)
                     if is_fallback:
                         meta = dict(normalized.provider_metadata)
                         meta["fallback_used"] = True
-                        meta["primary_model"] = model
+                        meta["primary_model"] = primary_model
                         return normalized.model_copy(update={"provider_metadata": meta})
                     return normalized
                 except Exception as exc:
                     classified = _classify_sdk_error(exc)
                     last_error = classified
+                    self._record_rate_usage(0)
                     can_try_fallback = (
                         model_idx + 1 < len(candidate_models)
                         and (
@@ -442,11 +562,15 @@ class GeminiLLMClient(LLMClient):
                         )
                     )
                     if not classified.retryable:
+                        if isinstance(classified, (LLMModelNotFoundError, LLMQuotaExhaustedError)):
+                            self._mark_model_cooldown(active_model)
                         if can_try_fallback:
                             retry_count += 1
                             break
                         raise classified from exc
                     if attempt + 1 >= model_attempts:
+                        if isinstance(classified, LLMRateLimitError):
+                            self._mark_model_cooldown(active_model)
                         if can_try_fallback:
                             retry_count += 1
                             break

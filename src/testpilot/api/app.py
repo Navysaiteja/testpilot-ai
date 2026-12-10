@@ -392,11 +392,12 @@ def create_app(
     def _require_api_auth(
         x_api_key: str | None = Header(default=None),
         authorization: str | None = Header(default=None),
+        token: str | None = Query(default=None),
     ) -> None:
         if resolved_settings.api_auth_token is None:
             return
         expected = resolved_settings.api_auth_token.get_secret_value()
-        supplied = x_api_key
+        supplied = x_api_key or token
         if supplied is None and authorization and authorization.lower().startswith("bearer "):
             supplied = authorization[7:].strip()
         if not supplied:
@@ -404,17 +405,32 @@ def create_app(
         if not hmac.compare_digest(supplied, expected):
             raise HTTPException(status_code=403, detail="Invalid API authentication token.")
 
+    def _authorize_visitor(
+        state: AgentRunState,
+        x_visitor_id: str | None,
+        query_visitor_id: str | None = None,
+    ) -> None:
+        if state.visitor_id is None:
+            return
+        supplied = x_visitor_id or query_visitor_id
+        if not supplied or not hmac.compare_digest(supplied, state.visitor_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied: run belongs to a different visitor session.",
+            )
+
     def _authorize_run_access(
         run_id: str,
         x_session_token: str | None = Header(default=None),
         x_api_key: str | None = Header(default=None),
         authorization: str | None = Header(default=None),
+        token: str | None = Query(default=None),
     ) -> None:
         if authorized_tokens is not None:
             expected = authorized_tokens.get(run_id)
             if expected is None:
                 raise HTTPException(status_code=403, detail="Session not authorized.")
-            supplied = x_session_token
+            supplied = x_session_token or token
             if supplied is None and authorization and authorization.lower().startswith("bearer "):
                 supplied = authorization[7:].strip()
             if not supplied:
@@ -422,7 +438,7 @@ def create_app(
             if not hmac.compare_digest(supplied, expected):
                 raise HTTPException(status_code=403, detail="Invalid session authorization token.")
             return
-        _require_api_auth(x_api_key=x_api_key, authorization=authorization)
+        _require_api_auth(x_api_key=x_api_key, authorization=authorization, token=token)
 
     application = FastAPI(
         title=resolved_settings.app_name,
@@ -454,9 +470,11 @@ def create_app(
         )
 
     @application.get("/dashboard", response_model=DashboardSummary, tags=["observability"])
-    def get_dashboard() -> DashboardSummary:
-        """Return aggregated dashboard statistics from persisted runs and reports."""
-        runs = resolved_run_store.list_runs()
+    def get_dashboard(
+        x_visitor_id: str | None = Header(default=None),
+    ) -> DashboardSummary:
+        """Return aggregated dashboard statistics scoped to the visitor when provided."""
+        runs = resolved_run_store.list_runs(visitor_id=x_visitor_id)
         total_runs = len(runs)
         completed_runs = sum(1 for r in runs if r.status == AgentRunStatus.COMPLETED)
         active_runs = sum(
@@ -518,9 +536,18 @@ def create_app(
     async def start_run(
         req: StartRunRequest,
         request: Request,
-        _: None = Depends(_require_api_auth),
+        x_visitor_id: str | None = Header(default=None),
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
     ) -> StartRunResponse:
-        """Start an asynchronous QA agent run against an authorized target URL."""
+        """Start an asynchronous QA agent run.
+
+        Live Gemini runs require `API_AUTH_TOKEN` when configured; Offline Demo
+        runs are open to visitors under tighter step/timeout bounds.
+        """
+        if req.mode == "live":
+            _require_api_auth(x_api_key=x_api_key, authorization=authorization, token=None)
+
         client_host = request.client.host if request.client else "unknown"
         rate_limiter.check(client_host)
 
@@ -531,10 +558,16 @@ def create_app(
                 detail="Invalid or disallowed target_url (must be http/https and not an SSRF target).",
             )
 
-        effective_steps = min(req.max_steps, resolved_settings.agent_max_steps)
-        effective_timeout = min(
-            req.timeout_seconds, resolved_settings.agent_run_timeout_seconds
-        )
+        if req.mode == "offline_demo":
+            effective_steps = min(req.max_steps, 8, resolved_settings.agent_max_steps)
+            effective_timeout = min(
+                req.timeout_seconds, 60, resolved_settings.agent_run_timeout_seconds
+            )
+        else:
+            effective_steps = min(req.max_steps, resolved_settings.agent_max_steps)
+            effective_timeout = min(
+                req.timeout_seconds, resolved_settings.agent_run_timeout_seconds
+            )
         effective_tokens = req.max_total_tokens
         if resolved_settings.agent_max_total_tokens is not None:
             effective_tokens = (
@@ -556,6 +589,7 @@ def create_app(
         )
         initial_state = AgentRunState(
             run_id=run_id,
+            visitor_id=x_visitor_id,
             objective=req.objective,
             target_url=req.target_url,  # type: ignore[arg-type]
             status=AgentRunStatus.PENDING,
@@ -593,6 +627,7 @@ def create_app(
                         await harness.run_objective(
                             req.objective,
                             run_id=run_id,
+                            visitor_id=x_visitor_id,
                             target_url=req.target_url,
                             config=agent_cfg,
                             system_instruction=build_qa_system_prompt(req.target_url),
@@ -610,6 +645,16 @@ def create_app(
                 failed_state.status = AgentRunStatus.FAILED
                 failed_state.error = f"{type(exc).__name__}: {exc}"
                 resolved_run_store.save(failed_state)
+                if resolved_qa_store.get_report(run_id) is None:
+                    events = resolved_trace_store.get_events(run_id)
+                    metrics = compute_run_metrics(failed_state, events)
+                    generate_qa_report(
+                        run_id,
+                        state=failed_state,
+                        metrics=metrics,
+                        store=resolved_qa_store,
+                        expected_features=req.expected_features,
+                    )
             finally:
                 active_cancellations.pop(run_id, None)
                 active_tasks.pop(run_id, None)
@@ -620,11 +665,17 @@ def create_app(
     @application.post("/runs/{run_id}/cancel", response_model=CancelRunResponse, tags=["runs"])
     def cancel_run(
         run_id: str,
-        _: None = Depends(_require_api_auth),
+        x_visitor_id: str | None = Header(default=None),
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
     ) -> CancelRunResponse:
         """Request cancellation of an active QA run."""
-        if resolved_run_store.get(run_id) is None:
+        state = resolved_run_store.get(run_id)
+        if state is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        _authorize_visitor(state, x_visitor_id)
+        if state.visitor_id is None:
+            _require_api_auth(x_api_key=x_api_key, authorization=authorization, token=None)
         ev = active_cancellations.get(run_id)
         if ev is not None:
             ev.set()
@@ -632,16 +683,22 @@ def create_app(
         return CancelRunResponse(run_id=run_id, cancel_requested=False)
 
     @application.get("/runs", response_model=list[AgentRunState], tags=["observability"])
-    def list_runs() -> list[AgentRunState]:
-        """Retrieve persisted run history ordered by most recently updated."""
-        return resolved_run_store.list_runs()
+    def list_runs(
+        x_visitor_id: str | None = Header(default=None),
+    ) -> list[AgentRunState]:
+        """Retrieve persisted run history scoped to the visitor when provided."""
+        return resolved_run_store.list_runs(visitor_id=x_visitor_id)
 
     @application.get("/runs/{run_id}", response_model=AgentRunState, tags=["observability"])
-    def get_run_status(run_id: str) -> AgentRunState:
+    def get_run_status(
+        run_id: str,
+        x_visitor_id: str | None = Header(default=None),
+    ) -> AgentRunState:
         """Retrieve current status and state snapshot for a specific run."""
         state = resolved_run_store.get(run_id)
         if state is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        _authorize_visitor(state, x_visitor_id)
         return state
 
     @application.get(
@@ -652,18 +709,25 @@ def create_app(
     def get_run_traces(
         run_id: str,
         after_sequence: int = Query(default=0, ge=0),
+        x_visitor_id: str | None = Header(default=None),
     ) -> list[AgentEvent]:
         """Retrieve chronological execution trace events for a specific run."""
-        if resolved_run_store.get(run_id) is None:
+        state = resolved_run_store.get(run_id)
+        if state is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        _authorize_visitor(state, x_visitor_id)
         return resolved_trace_store.get_events(run_id, after_sequence=after_sequence)
 
     @application.get("/runs/{run_id}/metrics", response_model=RunMetrics, tags=["observability"])
-    def get_run_metrics(run_id: str) -> RunMetrics:
+    def get_run_metrics(
+        run_id: str,
+        x_visitor_id: str | None = Header(default=None),
+    ) -> RunMetrics:
         """Retrieve aggregated execution metrics for a specific run."""
         state = resolved_run_store.get(run_id)
         if state is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        _authorize_visitor(state, x_visitor_id)
         events = resolved_trace_store.get_events(run_id)
         return compute_run_metrics(state, events)
 
@@ -672,9 +736,14 @@ def create_app(
         run_id: str,
         request: Request,
         after_sequence: int = Query(default=0, ge=0),
+        visitor_id: str | None = Query(default=None),
+        x_visitor_id: str | None = Header(default=None),
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     ) -> StreamingResponse:
         """Stream execution trace events in real time via Server-Sent Events (SSE)."""
+        state = resolved_run_store.get(run_id)
+        if state is not None:
+            _authorize_visitor(state, x_visitor_id, visitor_id)
         resume_seq = after_sequence
         if last_event_id is not None:
             try:
@@ -732,11 +801,24 @@ def create_app(
     )
     def get_run_findings(
         run_id: str,
-        _: None = Depends(_authorize_run_access),
+        x_visitor_id: str | None = Header(default=None),
+        x_session_token: str | None = Header(default=None),
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
     ) -> list[BugFinding]:
         """Retrieve bug findings for an authorized run."""
-        if resolved_run_store.get(run_id) is None:
+        state = resolved_run_store.get(run_id)
+        if state is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        _authorize_visitor(state, x_visitor_id)
+        if authorized_tokens is not None or state.visitor_id is None:
+            _authorize_run_access(
+                run_id,
+                x_session_token=x_session_token,
+                x_api_key=x_api_key,
+                authorization=authorization,
+                token=None,
+            )
         return resolved_qa_store.list_findings(run_id)
 
     @application.get(
@@ -746,9 +828,23 @@ def create_app(
     )
     def get_run_report(
         run_id: str,
-        _: None = Depends(_authorize_run_access),
+        x_visitor_id: str | None = Header(default=None),
+        x_session_token: str | None = Header(default=None),
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
     ) -> QAReport:
         """Retrieve the generated QA report for an authorized run."""
+        state = resolved_run_store.get(run_id)
+        if state is not None:
+            _authorize_visitor(state, x_visitor_id)
+        if authorized_tokens is not None or (state is not None and state.visitor_id is None):
+            _authorize_run_access(
+                run_id,
+                x_session_token=x_session_token,
+                x_api_key=x_api_key,
+                authorization=authorization,
+                token=None,
+            )
         report = resolved_qa_store.get_report(run_id)
         if report is None:
             raise HTTPException(status_code=404, detail=f"QA report for '{run_id}' not found.")
@@ -761,7 +857,12 @@ def create_app(
     def get_run_screenshot(
         run_id: str,
         filename: str,
-        _: None = Depends(_authorize_run_access),
+        visitor_id: str | None = Query(default=None),
+        token: str | None = Query(default=None),
+        x_visitor_id: str | None = Header(default=None),
+        x_session_token: str | None = Header(default=None),
+        x_api_key: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
     ) -> FileResponse:
         """Serve a screenshot only if owned by `run_id` and authorized."""
         if Path(filename).name != filename or ".." in filename:
@@ -770,6 +871,15 @@ def create_app(
         state = resolved_run_store.get(run_id)
         if state is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        _authorize_visitor(state, x_visitor_id, visitor_id)
+        if authorized_tokens is not None or state.visitor_id is None:
+            _authorize_run_access(
+                run_id,
+                x_session_token=x_session_token,
+                x_api_key=x_api_key,
+                authorization=authorization,
+                token=token,
+            )
 
         allowed_paths: dict[str, Path] = {}
         for res in state.tool_results:

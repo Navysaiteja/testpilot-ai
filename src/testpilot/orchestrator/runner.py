@@ -150,11 +150,12 @@ class Orchestrator:
                 )
 
                 history = self._memory.get_history(state.run_id)
+                tools = self._registry.list_tools()
                 window = self._context.build_context(
                     history,
                     system_instruction=system_instruction,
+                    tools=tools,
                 )
-                tools = self._registry.list_tools()
 
                 self._emit(
                     state.run_id,
@@ -344,6 +345,11 @@ class Orchestrator:
         except LLMError as exc:
             state.status = AgentRunStatus.FAILED
             state.error = redact_secrets(f"{exc.error_code}: {exc}")
+            if not state.summary:
+                state.summary = (
+                    f"Partial run halted at step {state.current_step} ({exc.error_code}). "
+                    "Any findings and evidence collected before termination are preserved."
+                )
             self._emit(
                 state.run_id,
                 AgentEventType.RUN_FAILED,

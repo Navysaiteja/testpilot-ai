@@ -21,13 +21,71 @@ export class ApiError extends Error {
   }
 }
 
+const VISITOR_ID_KEY = "testpilot_visitor_id";
+const ACCESS_TOKEN_KEY = "testpilot_access_token";
+
+export function getOrCreateVisitorId(): string {
+  try {
+    const existing = window.localStorage.getItem(VISITOR_ID_KEY);
+    if (existing && existing.trim()) {
+      return existing.trim();
+    }
+    const generated =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `visitor-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    window.localStorage.setItem(VISITOR_ID_KEY, generated);
+    return generated;
+  } catch {
+    return "visitor-anonymous";
+  }
+}
+
+export function getStoredAccessToken(): string | null {
+  try {
+    const raw = window.localStorage.getItem(ACCESS_TOKEN_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredAccessToken(token: string): void {
+  try {
+    const trimmed = token.trim();
+    if (trimmed) {
+      window.localStorage.setItem(ACCESS_TOKEN_KEY, trimmed);
+    } else {
+      window.localStorage.removeItem(ACCESS_TOKEN_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearStoredAccessToken(): void {
+  try {
+    window.localStorage.removeItem(ACCESS_TOKEN_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getStoredAccessToken();
+  const authHeaders: Record<string, string> = {
+    "X-Visitor-Id": getOrCreateVisitorId(),
+  };
+  if (token) {
+    authHeaders["Authorization"] = `Bearer ${token}`;
+  }
   const resp = await fetch(`${API_BASE}${path}`, {
+    ...init,
     headers: {
       "Content-Type": "application/json",
+      ...authHeaders,
       ...(init?.headers ?? {}),
     },
-    ...init,
   });
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
@@ -62,8 +120,25 @@ export const apiClient = {
       `/runs/${runId}/cancel`,
       { method: "POST" }
     ),
-  getStreamUrl: (runId: string, afterSequence = 0) =>
-    `${API_BASE}/runs/${runId}/stream?after_sequence=${afterSequence}`,
-  getScreenshotUrl: (runId: string, filename: string) =>
-    `${API_BASE}/runs/${runId}/screenshots/${encodeURIComponent(filename)}`,
+  getStreamUrl: (runId: string, afterSequence = 0) => {
+    const params = new URLSearchParams({
+      after_sequence: String(afterSequence),
+      visitor_id: getOrCreateVisitorId(),
+    });
+    const token = getStoredAccessToken();
+    if (token) {
+      params.set("token", token);
+    }
+    return `${API_BASE}/runs/${runId}/stream?${params.toString()}`;
+  },
+  getScreenshotUrl: (runId: string, filename: string) => {
+    const params = new URLSearchParams({
+      visitor_id: getOrCreateVisitorId(),
+    });
+    const token = getStoredAccessToken();
+    if (token) {
+      params.set("token", token);
+    }
+    return `${API_BASE}/runs/${runId}/screenshots/${encodeURIComponent(filename)}?${params.toString()}`;
+  },
 };

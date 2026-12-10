@@ -58,6 +58,8 @@ class LLMRateLimitError(LLMError):
         *,
         status_code: int | None = 429,
         retry_after_seconds: float | None = None,
+        quota_dimension: str | None = None,
+        provider_detail: str | None = None,
     ) -> None:
         super().__init__(
             message,
@@ -66,18 +68,29 @@ class LLMRateLimitError(LLMError):
             error_code="LLM_RATE_LIMIT",
         )
         self.retry_after_seconds = retry_after_seconds
+        self.quota_dimension = quota_dimension
+        self.provider_detail = provider_detail
 
 
 class LLMQuotaExhaustedError(LLMError):
     """Account or project quota exhausted (not resolved by immediate retries)."""
 
-    def __init__(self, message: str, *, status_code: int | None = 429) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = 429,
+        quota_dimension: str | None = None,
+        provider_detail: str | None = None,
+    ) -> None:
         super().__init__(
             message,
             retryable=False,
             status_code=status_code,
             error_code="LLM_QUOTA_EXHAUSTED",
         )
+        self.quota_dimension = quota_dimension
+        self.provider_detail = provider_detail
 
 
 class LLMTimeoutError(LLMError):

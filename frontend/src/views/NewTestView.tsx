@@ -1,12 +1,14 @@
 import { useState, type FormEvent } from "react";
-import { Play } from "lucide-react";
-import { apiClient } from "../api/client";
+import { KeyRound, Play } from "lucide-react";
+import { ApiError, apiClient } from "../api/client";
 import { Card, ErrorBanner } from "../components/ui";
 
 export function NewTestView({
   onRunStarted,
+  onOpenTokenModal,
 }: {
   onRunStarted: (runId: string) => void;
+  onOpenTokenModal?: () => void;
 }) {
   const [targetUrl, setTargetUrl] = useState("http://127.0.0.1:8001");
   const [objective, setObjective] = useState(
@@ -21,10 +23,12 @@ export function NewTestView({
   const [offlineDemo, setOfflineDemo] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [authRequiredError, setAuthRequiredError] = useState(false);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    setAuthRequiredError(false);
     setSubmitting(true);
     try {
       const features = expectedFeatures
@@ -46,6 +50,9 @@ export function NewTestView({
       });
       onRunStarted(res.run_id);
     } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        setAuthRequiredError(true);
+      }
       setError(err instanceof Error ? err.message : "Failed to start QA run.");
     } finally {
       setSubmitting(false);
@@ -62,7 +69,39 @@ export function NewTestView({
         </p>
       </div>
 
-      {error && <ErrorBanner message={error} />}
+      {error && (
+        <div className="space-y-2">
+          <ErrorBanner message={error} />
+          {authRequiredError && (
+            <div className="flex flex-wrap items-center gap-2 rounded-md border border-zinc-200 bg-white px-4 py-3 text-xs text-zinc-700">
+              <span className="mr-auto">
+                Live Gemini runs require a valid API access token.
+              </span>
+              {onOpenTokenModal && (
+                <button
+                  type="button"
+                  onClick={onOpenTokenModal}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-700"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  Enter Access Token
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setOfflineDemo(true);
+                  setError(null);
+                  setAuthRequiredError(false);
+                }}
+                className="rounded-md border border-zinc-200 px-3 py-1.5 font-medium text-zinc-700 hover:bg-zinc-50"
+              >
+                Use Offline Demo Mode
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       <Card className="p-6">
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-5">

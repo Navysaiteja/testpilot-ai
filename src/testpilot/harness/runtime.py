@@ -119,6 +119,7 @@ class AgentHarness:
         config: AgentConfig | None = None,
         system_instruction: str | None = None,
         run_id: str | None = None,
+        visitor_id: str | None = None,
         target_url: str | None = None,
         cancel_event: asyncio.Event | None = None,
         approved_call_ids: set[str] | None = None,
@@ -135,6 +136,8 @@ class AgentHarness:
         }
         if run_id is not None:
             state_kwargs["run_id"] = run_id
+        if visitor_id is not None:
+            state_kwargs["visitor_id"] = visitor_id
         if target_url is not None:
             state_kwargs["target_url"] = target_url
 

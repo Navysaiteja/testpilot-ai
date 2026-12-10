@@ -9,7 +9,7 @@ from testpilot.evaluation.models import (
 )
 from testpilot.evaluation.store import SQLiteQAReportStore
 from testpilot.evaluation.verifier import BugVerifier
-from testpilot.models import AgentRunState, RunMetrics
+from testpilot.models import AgentRunState, AgentRunStatus, RunMetrics
 
 
 def _extract_pages_visited(state: AgentRunState) -> list[str]:
@@ -78,6 +78,8 @@ def generate_qa_report(
         "passed_count": len(passed_tests),
         "untested_count": len(untested_features),
         "evidence_count": len(evidence_items),
+        "partial_report": state.status != AgentRunStatus.COMPLETED,
+        "termination_reason": state.error,
     }
 
     report = QAReport(

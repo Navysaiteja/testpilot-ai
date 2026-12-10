@@ -158,6 +158,7 @@ class AgentRunState(BaseModel):
     """Complete mutable state snapshot for an agent QA run."""
 
     run_id: str = Field(default_factory=lambda: uuid4().hex)
+    visitor_id: str | None = None
     objective: str = Field(..., min_length=1)
     target_url: HttpUrl | None = None
     status: AgentRunStatus = AgentRunStatus.PENDING

@@ -6,6 +6,7 @@ from typing import Any, Sequence
 from pydantic import BaseModel, Field
 
 from testpilot.models import LLMMessage, MessageRole
+from testpilot.tools.definition import ToolDefinition
 
 
 class ContextConfig(BaseModel):
@@ -21,6 +22,7 @@ class ContextWindow(BaseModel):
     system_instruction: str | None = None
     messages: list[LLMMessage] = Field(default_factory=list)
     estimated_tokens: int = Field(default=0, ge=0)
+    tool_schema_tokens: int = Field(default=0, ge=0)
     total_history_messages: int = Field(default=0, ge=0)
     included_messages: int = Field(default=0, ge=0)
     compacted_messages: int = Field(default=0, ge=0)
@@ -32,6 +34,59 @@ def estimate_text_tokens(text: str | None) -> int:
     if not text:
         return 0
     return max(1, (len(text) + 3) // 4)
+
+
+def estimate_tools_tokens(tools: Sequence[ToolDefinition]) -> int:
+    """Estimate token count for registered tool schemas sent to the LLM."""
+    if not tools:
+        return 0
+    total = 0
+    for tool in tools:
+        schema = tool.input_schema.model_json_schema()
+        total += 12 + estimate_text_tokens(tool.name) + estimate_text_tokens(tool.description)
+        total += estimate_text_tokens(json.dumps(schema, default=str))
+    return total
+
+
+def _summarize_omitted_units(units: Sequence[Sequence[LLMMessage]], *, max_chars: int = 1200) -> str:
+    """Build a compact factual summary of compacted history (pages, findings, actions)."""
+    pages: list[str] = []
+    findings: list[str] = []
+    passed: list[str] = []
+    actions: list[str] = []
+
+    for unit in units:
+        for msg in unit:
+            for tc in msg.tool_calls:
+                if tc.name in {"record_suspected_bug", "report_suspected_bug"}:
+                    title = str(tc.arguments.get("title", "")).strip()
+                    if title and title not in findings:
+                        findings.append(title)
+                elif tc.name == "record_passed_check":
+                    feat = str(tc.arguments.get("feature", "")).strip()
+                    if feat and feat not in passed:
+                        passed.append(feat)
+            for res in msg.tool_results:
+                status = "ok" if res.success else f"err:{res.error_code.value if res.error_code else 'fail'}"
+                actions.append(f"{res.tool_name}({status})")
+                if res.success and isinstance(res.output, dict):
+                    url = res.output.get("url")
+                    if isinstance(url, str) and url and url not in pages:
+                        pages.append(url)
+
+    lines: list[str] = []
+    if pages:
+        lines.append(f"Visited URLs: {', '.join(pages[:8])}")
+    if findings:
+        lines.append(f"Reported findings: {'; '.join(findings[:6])}")
+    if passed:
+        lines.append(f"Passed checks: {'; '.join(passed[:6])}")
+    if actions:
+        lines.append(f"Earlier actions ({len(actions)}): {', '.join(actions[-10:])}")
+    summary = " | ".join(lines)
+    if len(summary) > max_chars:
+        summary = summary[: max_chars - 3] + "..."
+    return summary
 
 
 def estimate_message_tokens(message: LLMMessage) -> int:
@@ -92,12 +147,13 @@ class ContextManager:
         history: Sequence[LLMMessage],
         *,
         system_instruction: str | None = None,
+        tools: Sequence[ToolDefinition] = (),
         max_context_tokens: int | None = None,
     ) -> ContextWindow:
         """Select messages from `history` that fit within the token budget.
 
         Always preserves:
-        1. `system_instruction`
+        1. `system_instruction` (and accounts for `tools` schema tokens)
         2. The original user goal (first `USER` message)
         3. Atomic `(MODEL function_call, TOOL function_response)` pairs and their
            `provider_content` / `thought_signature` continuation metadata.
@@ -124,12 +180,14 @@ class ContextManager:
 
         total_history = len(non_system)
         system_tokens = estimate_text_tokens(resolved_system)
+        tool_tokens = estimate_tools_tokens(tools)
 
         if not non_system:
             return ContextWindow(
                 system_instruction=resolved_system,
                 messages=[],
-                estimated_tokens=system_tokens,
+                estimated_tokens=system_tokens + tool_tokens,
+                tool_schema_tokens=tool_tokens,
                 total_history_messages=0,
                 included_messages=0,
                 compacted_messages=0,
@@ -150,8 +208,10 @@ class ContextManager:
         else:
             remaining_messages = list(non_system)
 
-        used_tokens = system_tokens + sum(
-            estimate_message_tokens(m) for m in prefix_messages
+        used_tokens = (
+            system_tokens
+            + tool_tokens
+            + sum(estimate_message_tokens(m) for m in prefix_messages)
         )
 
         units = _group_protocol_units(remaining_messages)
@@ -171,15 +231,20 @@ class ContextManager:
         for unit in reversed(selected_units_reversed):
             selected_tail.extend(unit)
 
+        omitted_unit_count = len(units) - len(selected_units_reversed)
+        omitted_units = units[:omitted_unit_count] if omitted_unit_count > 0 else []
+
         final_messages = prefix_messages + selected_tail
         included_count = len(final_messages)
         compacted_count = total_history - included_count
         was_compacted = compacted_count > 0
 
         if was_compacted:
+            summary = _summarize_omitted_units(omitted_units)
             note = (
                 f"[Context note: {compacted_count} earlier history message(s) omitted to fit "
-                f"the {budget}-token context budget; full history remains persisted.]"
+                f"the {budget}-token context budget; full history remains persisted."
+                + (f" Summary: {summary}]" if summary else "]")
             )
             resolved_system = f"{resolved_system}\n\n{note}" if resolved_system else note
             used_tokens += estimate_text_tokens(note)
@@ -188,6 +253,7 @@ class ContextManager:
             system_instruction=resolved_system,
             messages=final_messages,
             estimated_tokens=used_tokens,
+            tool_schema_tokens=tool_tokens,
             total_history_messages=total_history,
             included_messages=included_count,
             compacted_messages=compacted_count,

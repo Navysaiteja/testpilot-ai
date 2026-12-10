@@ -63,7 +63,7 @@ def test_all_browser_tools_discover_intentional_bugs(tmp_path: Path) -> None:
             ) as session:
                 registry = ToolRegistry()
                 register_browser_tools(registry, session)
-                assert len(registry) == 9
+                assert len(registry) == 10
 
                 executor = ToolExecutor(
                     registry,

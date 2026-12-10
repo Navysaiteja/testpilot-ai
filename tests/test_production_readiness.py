@@ -1,9 +1,11 @@
 """Tests for production API auth, rate limiting, spending caps, logging, and SPA serving."""
 
+import asyncio
 import logging
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import httpx
 
 from testpilot.api.app import create_app
 from testpilot.config import Settings
@@ -98,3 +100,116 @@ def test_spa_frontend_serving_when_dist_exists(tmp_path: Path) -> None:
     assert root.status_code == 200
     assert "TestPilot UI" in root.text
     assert client.get("/health").status_code == 200
+
+
+def test_anonymous_offline_demo_and_visitor_isolation(tmp_path: Path) -> None:
+    """Visitors can use dashboard and offline_demo without a token, with strict visitor isolation."""
+    settings = Settings(
+        _env_file=None,
+        database_url=f"sqlite:///{tmp_path / 'visitor_isolation.db'}",
+        api_auth_token="prod-secret-token",  # type: ignore[arg-type]
+        api_rate_limit_per_minute=20,
+        agent_max_steps=25,
+        agent_run_timeout_seconds=300,
+    )
+    app = create_app(
+        settings=settings,
+        llm_client_factory=lambda _s: FakeLLMClient(
+            [
+                LLMResponse(text="ok", finish_reason=LLMFinishReason.STOP, model="gemini-3.8-flash"),
+                LLMResponse(text="ok", finish_reason=LLMFinishReason.STOP, model="gemini-3.8-flash"),
+            ]
+        ),
+    )
+
+    visitor_a = {"X-Visitor-Id": "visitor-a"}
+    visitor_b = {"X-Visitor-Id": "visitor-b"}
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Dashboard and run listing are open without API_AUTH_TOKEN
+            assert (await client.get("/dashboard", headers=visitor_a)).status_code == 200
+            assert (await client.get("/runs", headers=visitor_a)).json() == []
+
+            # Live mode requires valid API_AUTH_TOKEN
+            live_payload = {
+                "target_url": "http://127.0.0.1:8001",
+                "objective": "Test live auth",
+                "mode": "live",
+            }
+            assert (
+                await client.post("/runs", json=live_payload, headers=visitor_a)
+            ).status_code == 401
+            assert (
+                await client.post(
+                    "/runs",
+                    json=live_payload,
+                    headers={**visitor_a, "Authorization": "Bearer wrong-token"},
+                )
+            ).status_code == 403
+
+            # Offline demo works without API_AUTH_TOKEN and clamps resource limits
+            demo_payload = {
+                "target_url": "http://127.0.0.1:8001",
+                "objective": "Test offline demo",
+                "max_steps": 25,
+                "timeout_seconds": 300,
+                "mode": "offline_demo",
+            }
+            demo_resp = await client.post("/runs", json=demo_payload, headers=visitor_a)
+            assert demo_resp.status_code == 202
+            run_id = demo_resp.json()["run_id"]
+
+            state_resp = await client.get(f"/runs/{run_id}", headers=visitor_a)
+            assert state_resp.status_code == 200
+            assert state_resp.json()["config"]["max_steps"] <= 8
+            assert state_resp.json()["config"]["timeout_seconds"] <= 60
+
+            # Visitor A sees its own run in /runs and /dashboard
+            assert [
+                r["run_id"] for r in (await client.get("/runs", headers=visitor_a)).json()
+            ] == [run_id]
+            assert (await client.get("/dashboard", headers=visitor_a)).json()["total_runs"] == 1
+            assert (
+                await client.get(f"/runs/{run_id}/traces", headers=visitor_a)
+            ).status_code == 200
+            assert (
+                await client.get(f"/runs/{run_id}/metrics", headers=visitor_a)
+            ).status_code == 200
+
+            # Visitor B cannot see Visitor A's run or access any of its resources
+            assert (await client.get("/runs", headers=visitor_b)).json() == []
+            assert (await client.get("/dashboard", headers=visitor_b)).json()["total_runs"] == 0
+            assert (await client.get(f"/runs/{run_id}", headers=visitor_b)).status_code == 403
+            assert (
+                await client.get(f"/runs/{run_id}/traces", headers=visitor_b)
+            ).status_code == 403
+            assert (
+                await client.get(f"/runs/{run_id}/metrics", headers=visitor_b)
+            ).status_code == 403
+            assert (
+                await client.get(f"/runs/{run_id}/report", headers=visitor_b)
+            ).status_code == 403
+            assert (
+                await client.post(f"/runs/{run_id}/cancel", headers=visitor_b)
+            ).status_code == 403
+            assert (
+                await client.get(f"/runs/{run_id}/stream?visitor_id=visitor-b")
+            ).status_code == 403
+            assert (
+                await client.get(f"/runs/{run_id}/screenshots/shot.png?visitor_id=visitor-b")
+            ).status_code == 403
+
+            # Cancel offline demo run and verify Visitor A's persisted report is accessible
+            await client.post(f"/runs/{run_id}/cancel", headers=visitor_a)
+            for _ in range(80):
+                st = (await client.get(f"/runs/{run_id}", headers=visitor_a)).json()["status"]
+                if st in {"completed", "failed", "cancelled"}:
+                    break
+                await asyncio.sleep(0.05)
+            assert (
+                await client.get(f"/runs/{run_id}/report", headers=visitor_a)
+            ).status_code == 200
+
+    asyncio.run(_run())

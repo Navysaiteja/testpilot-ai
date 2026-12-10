@@ -5,9 +5,16 @@ import {
   FileCheck2,
   FlaskConical,
   History,
+  KeyRound,
   LayoutDashboard,
   PlusCircle,
 } from "lucide-react";
+import {
+  clearStoredAccessToken,
+  getStoredAccessToken,
+  setStoredAccessToken,
+} from "./api/client";
+import { AccessTokenModal } from "./components/AccessTokenModal";
 import { DashboardView } from "./views/DashboardView";
 import { EvaluationView } from "./views/EvaluationView";
 import { LiveExecutionView } from "./views/LiveExecutionView";
@@ -38,6 +45,10 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutDashboard }[] =
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [accessToken, setAccessToken] = useState<string | null>(() =>
+    getStoredAccessToken()
+  );
+  const [tokenModalOpen, setTokenModalOpen] = useState(false);
 
   const handleSelectRun = (
     runId: string,
@@ -55,7 +66,7 @@ export default function App() {
   return (
     <div className="flex min-h-screen flex-col bg-zinc-50 md:flex-row">
       {/* Sidebar */}
-      <aside className="w-full shrink-0 border-b border-zinc-200 bg-white md:w-60 md:border-b-0 md:border-r">
+      <aside className="flex w-full shrink-0 flex-col border-b border-zinc-200 bg-white md:w-60 md:border-b-0 md:border-r">
         <div className="flex items-center justify-between border-b border-zinc-200 px-4 py-3.5">
           <div className="flex items-center gap-2">
             <div className="flex h-6 w-6 items-center justify-center rounded-md bg-indigo-600 text-xs font-bold text-white">
@@ -65,11 +76,21 @@ export default function App() {
               TestPilot AI
             </span>
           </div>
-          {selectedRunId && (
-            <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500 md:hidden">
-              {selectedRunId.slice(0, 8)}
-            </span>
-          )}
+          <div className="flex items-center gap-2">
+            {selectedRunId && (
+              <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500 md:hidden">
+                {selectedRunId.slice(0, 8)}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setTokenModalOpen(true)}
+              className="inline-flex items-center gap-1 rounded border border-zinc-200 px-2 py-1 text-[11px] font-medium text-zinc-600 hover:bg-zinc-50 md:hidden"
+            >
+              <KeyRound className="h-3 w-3" />
+              {accessToken ? "Token Set" : "Demo"}
+            </button>
+          </div>
         </div>
 
         <nav
@@ -111,6 +132,28 @@ export default function App() {
             </p>
           </div>
         )}
+
+        <div className="mt-auto hidden border-t border-zinc-200 p-3 md:block">
+          <button
+            type="button"
+            onClick={() => setTokenModalOpen(true)}
+            className="flex w-full items-center justify-between rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2 text-left text-xs transition-colors hover:bg-zinc-100"
+          >
+            <span className="flex items-center gap-2 font-medium text-zinc-700">
+              <KeyRound className="h-3.5 w-3.5 text-zinc-500" />
+              Access Token
+            </span>
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                accessToken
+                  ? "bg-emerald-50 text-emerald-700"
+                  : "bg-zinc-200/70 text-zinc-600"
+              }`}
+            >
+              {accessToken ? "Token Set" : "Demo Only"}
+            </span>
+          </button>
+        </div>
       </aside>
 
       {/* Main Content */}
@@ -123,7 +166,10 @@ export default function App() {
             />
           )}
           {activeTab === "new-test" && (
-            <NewTestView onRunStarted={handleRunStarted} />
+            <NewTestView
+              onRunStarted={handleRunStarted}
+              onOpenTokenModal={() => setTokenModalOpen(true)}
+            />
           )}
           {activeTab === "live" && (
             <LiveExecutionView
@@ -142,6 +188,20 @@ export default function App() {
           {activeTab === "evaluation" && <EvaluationView />}
         </div>
       </main>
+
+      <AccessTokenModal
+        open={tokenModalOpen}
+        currentToken={accessToken}
+        onClose={() => setTokenModalOpen(false)}
+        onSave={(token) => {
+          setStoredAccessToken(token);
+          setAccessToken(token);
+        }}
+        onClear={() => {
+          clearStoredAccessToken();
+          setAccessToken(null);
+        }}
+      />
     </div>
   );
 }

@@ -1,6 +1,6 @@
 """Playwright browser tools registered into TestPilot AI's ToolRegistry."""
 
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from testpilot.browser.session import BrowserSession
 from testpilot.tools.definition import (
@@ -29,6 +29,26 @@ class SelectorInput(ToolInputSchema):
 class FillInput(ToolInputSchema):
     selector: str = Field(..., min_length=1, description="CSS selector for input field.")
     value: str = Field(..., description="Text value to enter into the input field.")
+
+
+class FormFieldInput(BaseModel):
+    """Single field entry for batch form filling."""
+
+    selector: str = Field(..., min_length=1, description="CSS selector for input field.")
+    value: str = Field(..., description="Text value to enter into the input field.")
+
+
+class FillFormInput(ToolInputSchema):
+    fields: list[FormFieldInput] = Field(
+        ...,
+        min_length=1,
+        max_length=20,
+        description="Ordered list of {selector, value} pairs to fill in one batch.",
+    )
+    submit_selector: str | None = Field(
+        default=None,
+        description="Optional CSS selector of a submit button to click after filling all fields.",
+    )
 
 
 class EmptyBrowserInput(ToolInputSchema):
@@ -94,6 +114,16 @@ def register_browser_tools(
             description="Enter text into an input field matching a CSS selector.",
             input_schema=FillInput,
             func=session.fill,
+            timeout_seconds=timeout_seconds,
+            side_effect=ToolSideEffect.STATE_CHANGING,
+        ),
+        ToolDefinition(
+            name="fill_form",
+            description=(
+                "Batch-fill multiple form fields in a single step and optionally click a submit button."
+            ),
+            input_schema=FillFormInput,
+            func=session.fill_form,
             timeout_seconds=timeout_seconds,
             side_effect=ToolSideEffect.STATE_CHANGING,
         ),

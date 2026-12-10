@@ -46,12 +46,15 @@ class Settings(BaseSettings):
     llm_timeout_seconds: int = Field(default=60, ge=1)
     llm_max_retries: int = Field(default=3, ge=0, le=10)
     llm_max_output_tokens: int | None = Field(default=2048, ge=1)
+    llm_rpm_limit: int | None = Field(default=10, ge=1, le=10000)
+    llm_tpm_limit: int | None = Field(default=200000, ge=1000)
+    llm_model_cooldown_seconds: float = Field(default=300.0, ge=0.0)
 
     # Agent Harness Defaults
     agent_max_steps: int = Field(default=25, ge=1, le=200)
     agent_run_timeout_seconds: int = Field(default=300, ge=1)
     agent_max_total_tokens: int | None = Field(default=None, ge=100)
-    context_max_tokens: int = Field(default=8000, ge=256)
+    context_max_tokens: int = Field(default=4000, ge=256)
 
     # Persistence
     database_url: str = "sqlite:///./data/testpilot.db"
