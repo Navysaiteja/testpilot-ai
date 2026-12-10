@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Local data & artifacts
+data/
+*.db
+*.sqlite
+*.sqlite3
+logs/
+screenshots/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+# AI conversation transcripts
+AI_TRANSCRIPT.md
+AI_TRANSCRIPT.*
+transcript.jsonl
+transcript_full.jsonl
+*transcript*.jsonl

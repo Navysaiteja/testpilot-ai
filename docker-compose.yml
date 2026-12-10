@@ -1,0 +1,38 @@
+services:
+  testpilot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      ENVIRONMENT: production
+      PORT: 8000
+      DATABASE_URL: "sqlite:////app/data/testpilot.db"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-3.8-flash}"
+      API_AUTH_TOKEN: "${API_AUTH_TOKEN:-}"
+      API_RATE_LIMIT_PER_MINUTE: "${API_RATE_LIMIT_PER_MINUTE:-30}"
+    volumes:
+      - testpilot_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  novashop:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["uvicorn", "testpilot.demo_site.app:demo_site_app", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  testpilot_data:
